@@ -3,7 +3,7 @@
 | Branch | Release | Status | Latest version |
 |---|---|---|---|
 | [`d3dmetal-wine-support`](../../tree/d3dmetal-wine-support) | stable | tested | [`v0.1_beta`](../../releases/tag/v0.1_beta) |
-| [`staging`](../../tree/staging) | pre-release | untested | [`v0.2_beta`](../../releases/tag/v0.2_beta) |
+| [`staging`](../../tree/staging) | pre-release | untested | [`v0.3_beta`](../../releases/tag/v0.3_beta) |
 
 This README describes the stable branch; see the [changes in `staging`](../../compare/d3dmetal-wine-support...staging).
 
