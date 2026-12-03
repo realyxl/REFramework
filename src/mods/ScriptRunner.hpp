@@ -15,6 +15,8 @@
 
 #include "sdk/RETypeDB.hpp"
 #include "utility/FunctionHook.hpp"
+#include <utility/ScopeGuard.hpp>
+#include <utility/SafeCallbackVector.hpp>
 
 #include "Mod.hpp"
 
@@ -119,6 +121,11 @@ public:
         LAST
     };
 
+    enum class ReCallbackNextAction: uint32_t {
+        CONTINUE = 0,
+        STOP = 1
+    };
+
     struct GarbageCollectionData {
         GarbageCollectionHandler gc_handler{GarbageCollectionHandler::REFRAMEWORK_MANAGED};
         GarbageCollectionType gc_type{GarbageCollectionType::FULL};
@@ -134,6 +141,7 @@ public:
 
     void run_script(const std::string& p);
     sol::protected_function_result handle_protected_result(sol::protected_function_result result); // because protected_functions don't throw
+    bool should_remove_hook(const sol::protected_function_result &result);
 
     void on_frame();
     void on_draw_ui();
@@ -175,6 +183,13 @@ public:
         if (it != m_hook_storage.end()) {
             if (!it->second.empty()) {
                 it->second.pop_back();
+            }
+
+            // A hooked call made from inside another hook's callback returns here; the enclosing hook's
+            // storage is the new top of this thread's stack and must stay reachable for the rest of its callback.
+            if (!it->second.empty()) {
+                m_current_hook_storage = it->second.back();
+                return;
             }
         }
 
@@ -283,12 +298,12 @@ private:
 
     std::unordered_map<RETransform*, sol::protected_function> m_on_update_transform_fns{};
 
-    std::vector<sol::protected_function> m_pre_gui_draw_element_fns{};
-    std::vector<sol::protected_function> m_gui_draw_element_fns{};
-    std::vector<sol::protected_function> m_on_draw_ui_fns{};
-    std::vector<sol::protected_function> m_on_frame_fns{};
-    std::vector<sol::protected_function> m_on_script_reset_fns{};
-    std::vector<sol::protected_function> m_on_config_save_fns{};
+    SafeCallbackVector<sol::protected_function> m_pre_gui_draw_element_fns{};
+    SafeCallbackVector<sol::protected_function> m_gui_draw_element_fns{};
+    SafeCallbackVector<sol::protected_function> m_on_draw_ui_fns{};
+    SafeCallbackVector<sol::protected_function> m_on_frame_fns{};
+    SafeCallbackVector<sol::protected_function> m_on_script_reset_fns{};
+    SafeCallbackVector<sol::protected_function> m_on_config_save_fns{};
 
     struct HookDef {
         ::REManagedObject* obj{nullptr};
@@ -299,7 +314,21 @@ private:
     };
 
     std::deque<HookDef> m_hooks_to_add{};
-    std::unordered_map<sdk::REMethodDefinition*, std::vector<HookManager::HookId>> m_hooks{};
+
+    // Lua callbacks of an installed hook. Shared with the hook's lambdas so the destructor can drop the
+    // Lua references under m_execution_mutex, then remove the hooks without holding it.
+    struct HookCallbacks {
+        sol::protected_function pre_cb;
+        sol::protected_function post_cb;
+        bool released{false}; // guarded by m_execution_mutex
+    };
+
+    struct InstalledHook {
+        HookManager::HookId id{};
+        std::shared_ptr<HookCallbacks> callbacks{};
+    };
+
+    std::unordered_map<sdk::REMethodDefinition*, std::vector<InstalledHook>> m_hooks{};
 
     // Using std::list rather than deque because the elements need to remain valid even if the list is resized.
     // Using sol::reference instead of sol::table to keep a guaranteed reference to the table.
@@ -308,7 +337,7 @@ private:
 
     struct DelegateStorage {
         std::weak_ptr<ScriptState> owner{}; // Weak pointer to the ScriptState that owns this delegate storage because the ScriptState may be deleted. 
-        std::vector<sol::protected_function> callbacks{};
+        SafeCallbackVector<sol::protected_function> callbacks{};
 
     };
 
@@ -352,6 +381,14 @@ public:
 
     const auto& get_state() {
         return m_main_state;
+    }
+
+    // Runs fn(main state, possibly null) while holding the lock reset_scripts() takes, so the main state can't be
+    // destroyed or replaced meanwhile.
+    template <typename F>
+    void with_main_state(F&& fn) {
+        std::scoped_lock _{m_access_mutex};
+        fn(m_main_state);
     }
 
     void lock() {

@@ -7,7 +7,7 @@
 #endif
 
 #define REFRAMEWORK_PLUGIN_VERSION_MAJOR 1
-#define REFRAMEWORK_PLUGIN_VERSION_MINOR 15
+#define REFRAMEWORK_PLUGIN_VERSION_MINOR 16
 #define REFRAMEWORK_PLUGIN_VERSION_PATCH 0
 
 #define REFRAMEWORK_RENDERER_D3D11 0
@@ -241,6 +241,10 @@ typedef struct {
     unsigned short (*get_flags)(REFrameworkMethodHandle);
     unsigned short (*get_impl_flags)(REFrameworkMethodHandle);
     unsigned int (*get_invoke_id)(REFrameworkMethodHandle);
+
+    /* since 1.16: one byte per parameter: 0 = by value, 1 = pointer, 2 = by reference (out/ref) */
+    /* out_size is the size in bytes of the out buffer, out_len how many were written */
+    REFrameworkResult (*get_param_modifiers)(REFrameworkMethodHandle, unsigned char* out, unsigned int out_size, unsigned int* out_len);
 } REFrameworkTDBMethod;
 
 typedef struct {
@@ -297,7 +301,7 @@ typedef struct {
     void (*release)(REFrameworkManagedObjectHandle);
     REFrameworkTypeDefinitionHandle (*get_type_definition)(REFrameworkManagedObjectHandle);
     bool (*is_managed_object)(void*);
-    unsigned int (*get_ref_count)(REFrameworkManagedObjectHandle);
+    int (*get_ref_count)(REFrameworkManagedObjectHandle);
     unsigned int (*get_size)(REFrameworkManagedObjectHandle);
     unsigned int (*get_vm_obj_type)(REFrameworkManagedObjectHandle);
     REFrameworkTypeInfoHandle (*get_type_info)(REFrameworkManagedObjectHandle); /* NOT a type definition */

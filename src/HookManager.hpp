@@ -4,6 +4,7 @@
 #include <functional>
 #include <vector>
 #include <memory>
+#include <atomic>
 #include <mutex>
 #include <stack>
 
@@ -57,6 +58,21 @@ public:
         //uintptr_t ret_val{};
         sdk::REMethodDefinition* fn_def{};
         sdk::RETypeDefinition* ret_ty{};
+        size_t num_arg_slots{}; // get_arg_slots(fn_def).size(), the size of each thread's args array.
+
+        // One native argument of a hooked call; the args array a hook sees holds argument i in slot i.
+        struct ArgSlot {
+            uint32_t position{}; // argument position in the native call: 0-3 registers, 4+ stack
+            bool is_float{};     // by-value float/double: xmm register instead of the integer one
+            bool spare{};        // one of the slots after the parameters: possibly not an argument at all
+        };
+
+        // The native arguments a hook sees, in call order: the return buffer for methods that return a struct through
+        // one (passed ahead of everything else), the thread context, this (instance methods), the parameters, then 2
+        // spare slots for hidden arguments we may not know about.
+        static std::vector<ArgSlot> get_arg_slots(sdk::REMethodDefinition* fn);
+        static bool is_float_type(sdk::RETypeDefinition* t);
+
         std::recursive_mutex mux{};
         std::shared_mutex access_mux{};
 
@@ -83,7 +99,7 @@ public:
         };
 
         // Thread->storage
-        std::unordered_map<size_t, std::unique_ptr<HookStorage>> thread_storage{};
+        std::unordered_map<std::thread::id, std::unique_ptr<HookStorage>> thread_storage{};
         std::shared_mutex storage_mux{};
 
         HookedFn(HookManager& hm);
@@ -103,7 +119,10 @@ public:
         }
 
         __declspec(noinline) static HookStorage* get_storage(HookedFn* fn) {
-            auto tid = std::hash<std::thread::id>{}(std::this_thread::get_id());
+            // Use the thread id itself as the key instead of std::hash<std::thread::id>.
+            // Hashing the id introduces an unnecessary collision risk and makes the
+            // storage depend on the standard library's hash implementation.
+            auto tid = std::this_thread::get_id();
             {
                 std::shared_lock _{fn->storage_mux};
 
@@ -115,7 +134,7 @@ public:
             std::unique_lock _{fn->storage_mux};
             auto& ts = fn->thread_storage[tid];
             ts = std::make_unique<HookStorage>();
-            ts->args_impl.resize(size_t(2) + 2 + fn->fn_def->get_num_params());
+            ts->args_impl.resize(fn->num_arg_slots);
             ts->args = ts->args_impl.data();
 
             return ts.get();
@@ -154,6 +173,9 @@ public:
             return add_vtable(either_or.obj, either_or.fn, pre_fn, post_fn);
         }
     }
+
+    // Waits for in-flight callbacks of the hook to finish. Don't call it from inside that hook's own
+    // callback, or while holding a lock its callbacks take (e.g. the Lua lock via lock_lua): both deadlock.
     void remove(sdk::REMethodDefinition* fn, HookId id);
 
 private:
@@ -165,10 +187,17 @@ private:
 
     asmjit::JitRuntime m_jit{};
     std::mutex m_jit_mux{};
+    // m_map_mux guards m_hooked_fns (entries are never erased). It is never held while waiting on a
+    // hook's access_mux, because hook callbacks hold access_mux shared and may call add()/remove().
+    // m_vtable_mux guards m_hooked_vtables and is held across vtable hook operations, including access_mux
+    // waits. Only Lua creates vtable hooks; ScriptState drops its Lua lock before removing hooks, so the
+    // callbacks being waited on can always finish. The two mutexes are never held together.
+    std::mutex m_map_mux{};
+    std::mutex m_vtable_mux{};
     std::unordered_map<sdk::REMethodDefinition*, std::unique_ptr<HookedFn>> m_hooked_fns{};
     std::unordered_map<::REManagedObject*, std::unique_ptr<HookedVTable>> m_hooked_vtables{};
 
-    HookId m_next_hook_id{1};
+    std::atomic<HookId> m_next_hook_id{1};
 };
 
 inline HookManager g_hookman{};

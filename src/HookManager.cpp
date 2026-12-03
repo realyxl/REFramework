@@ -1,4 +1,7 @@
+#include <malloc.h>
+#include <algorithm>
 #include <ranges>
+#include <string_view>
 
 #include <hde64.h>
 #include <spdlog/spdlog.h>
@@ -33,7 +36,7 @@ void* get_actual_function(void* possible_fn) {
         }
 
         if (hde.opcode == 0xE9) { // jmp.
-            actual_fn = (void*)(ip + hde.imm.imm32);
+            actual_fn = (void*)(ip + static_cast<int32_t>(hde.imm.imm32));
             break;
         }
     }
@@ -43,6 +46,26 @@ void* get_actual_function(void* possible_fn) {
     }
 
     return actual_fn;
+}
+
+// Runs a hook callback. C++ exceptions propagate to the caller's catch blocks. Structured exceptions
+// (access violations etc.), which /EHa would otherwise hand to catch(...) without a code, are handled
+// here so the code can be logged. Returns the exception code, or 0 if none was raised.
+template <typename F>
+DWORD call_callback(F&& callback) {
+    __try {
+        callback();
+    } __except (GetExceptionCode() == 0xE06D7363 ? EXCEPTION_CONTINUE_SEARCH : EXCEPTION_EXECUTE_HANDLER) {
+        const auto code = GetExceptionCode();
+
+        if (code == EXCEPTION_STACK_OVERFLOW) {
+            _resetstkoflw(); // restore the guard page, or the next overflow kills the process
+        }
+
+        return code;
+    }
+
+    return 0;
 }
 }
 
@@ -90,8 +113,22 @@ HookManager::PreHookResult HookManager::HookedFn::on_pre_hook() {
 
     for (const auto& cb : cbs) {
         if (cb.pre_fn) {
-            if (cb.pre_fn(storage->args_impl, arg_tys, ret_addr_pre) == PreHookResult::SKIP_ORIGINAL) {
-                any_skipped = true;
+            // An exception escaping a callback would unwind past the bookkeeping below
+            // (pre_depth, access_mux), leaving the hook locked for good.
+            try {
+                const auto seh_code = detail::call_callback([&] {
+                    if (cb.pre_fn(storage->args_impl, arg_tys, ret_addr_pre) == PreHookResult::SKIP_ORIGINAL) {
+                        any_skipped = true;
+                    }
+                });
+
+                if (seh_code != 0) {
+                    spdlog::error("[HookManager] Structured exception 0x{:X} in pre-hook for '{}'", seh_code, fn_def->get_name());
+                }
+            } catch (const std::exception& e) {
+                spdlog::error("[HookManager] Exception in pre-hook for '{}': {}", fn_def->get_name(), e.what());
+            } catch (...) {
+                spdlog::error("[HookManager] Unknown exception in pre-hook for '{}'", fn_def->get_name());
             }
         }
     }
@@ -136,7 +173,20 @@ void HookManager::HookedFn::on_post_hook() {
             // Valid return address in recursion scenario is no longer supported with this API.
             // We just pass ret_addr_pre for now, even though it's not accurate.
             // Hooks will not have much use for the return address anyway.
-            cb.post_fn(ret_val, ret_ty, storage->ret_addr_pre); 
+            // See on_pre_hook: exceptions must not unwind past post_depth/access_mux bookkeeping.
+            try {
+                const auto seh_code = detail::call_callback([&] {
+                    cb.post_fn(ret_val, ret_ty, storage->ret_addr_pre);
+                });
+
+                if (seh_code != 0) {
+                    spdlog::error("[HookManager] Structured exception 0x{:X} in post-hook for '{}'", seh_code, fn_def->get_name());
+                }
+            } catch (const std::exception& e) {
+                spdlog::error("[HookManager] Exception in post-hook for '{}': {}", fn_def->get_name(), e.what());
+            } catch (...) {
+                spdlog::error("[HookManager] Unknown exception in post-hook for '{}'", fn_def->get_name());
+            }
         }
     }
 
@@ -147,9 +197,88 @@ void HookManager::HookedFn::on_post_hook() {
     }
 }
 
+bool HookManager::HookedFn::is_float_type(sdk::RETypeDefinition* t) {
+    if (t == nullptr) {
+        return false;
+    }
+
+    const auto name = t->get_full_name();
+    return name == "System.Single" || name == "System.Double";
+}
+
+// Whether a method returning `t` takes a hidden return buffer as its first native argument: value types other than
+// primitives and enums, or any value type larger than 8 bytes (the rule invoke() applies). Decided from type metadata
+// only. RETypeDefinition::is_primitive() asks the managed runtime, which must not happen here: hooks are installed
+// under m_map_mux, possibly from a plugin's init thread, and is_primitive() caches "not primitive" for good when the
+// runtime type isn't available yet, which would lay out e.g. bool f(float) as buffer-returning.
+static bool returns_through_buffer(sdk::RETypeDefinition* t) {
+    if (t == nullptr || !t->is_value_type()) {
+        return false;
+    }
+
+    const auto name = t->get_full_name();
+
+    // invoke() counts System.Void as a non-primitive value type, but void methods take no buffer.
+    if (name == "System.Void") {
+        return false;
+    }
+
+    if (t->get_valuetype_size() > sizeof(void*)) {
+        return true;
+    }
+
+    if (t->is_enum()) {
+        return false;
+    }
+
+    static constexpr std::string_view primitives[] = {
+        "System.Boolean", "System.Char", "System.SByte", "System.Byte", "System.Int16", "System.UInt16", "System.Int32",
+        "System.UInt32", "System.Int64", "System.UInt64", "System.IntPtr", "System.UIntPtr", "System.Single", "System.Double",
+    };
+
+    return std::ranges::find(primitives, name) == std::end(primitives);
+}
+
+std::vector<HookManager::HookedFn::ArgSlot> HookManager::HookedFn::get_arg_slots(sdk::REMethodDefinition* fn) {
+    // Hidden arguments that we may not know about, after the parameters.
+    constexpr uint32_t HIDDEN_ARGUMENT_COUNT = 2;
+
+    const auto num_params = fn->get_num_params();
+    const auto param_types = fn->get_param_types();
+    const auto param_modifiers = fn->get_param_modifiers();
+
+    // A struct return buffer comes first, ahead of the thread context.
+    const bool returns_through_buffer = ::returns_through_buffer(fn->get_return_type());
+
+    std::vector<ArgSlot> slots{};
+    uint32_t position = 0;
+
+    if (returns_through_buffer) {
+        slots.push_back({position++, false}); // return buffer
+    }
+
+    slots.push_back({position++, false}); // thread context
+
+    if (!fn->is_static()) {
+        slots.push_back({position++, false}); // this
+    }
+
+    for (uint32_t i = 0; i < num_params + HIDDEN_ARGUMENT_COUNT; ++i) {
+        // Only by-value floats travel in XMM; out/ref/pointer floats are pointers in the integer registers.
+        const bool by_value = i >= param_modifiers.size() || param_modifiers[i] == sdk::REMethodDefinition::ParamModifier::None;
+        const bool is_float = i < num_params && i < param_types.size() && by_value && is_float_type(param_types[i]);
+
+        slots.push_back({position++, is_float, i >= num_params});
+    }
+
+    return slots;
+}
+
 void HookManager::create_jitted_facilitator(std::unique_ptr<HookManager::HookedFn>& hook, sdk::REMethodDefinition* fn, std::function<uintptr_t ()> hook_initialization, std::function<void ()> hook_create) {
+    const auto slots = HookedFn::get_arg_slots(fn);
+    hook->num_arg_slots = slots.size(); // before get_storage creates this thread's args array
+
     auto& args = hook->get_storage(hook.get())->args_impl;
-    auto& arg_tys = hook->arg_tys;
     auto& fn_hook = hook->fn_hook;
 
     using namespace asmjit;
@@ -160,12 +289,6 @@ void HookManager::create_jitted_facilitator(std::unique_ptr<HookManager::HookedF
     code.init(m_jit.environment());
 
     Assembler a{&code};
-
-    // Make sure we have room to store the arguments.
-    // + 2 for the thread context + this pointer.
-    // Another + 2 for hidden arguments that we may not know about.
-    constexpr auto HIDDEN_ARGUMENT_COUNT = 2;
-    //args.resize(size_t(2) + HIDDEN_ARGUMENT_COUNT + fn->get_num_params());
 
     // Generate the facilitator function that will store the arguments, call on_hook, 
     // restore the arguments, and call the original function.
@@ -272,74 +395,35 @@ void HookManager::create_jitted_facilitator(std::unique_ptr<HookManager::HookedF
     constexpr auto hook_args_offset = offsetof(HookedFn::HookStorage, args);
     static_assert(hook_args_offset == 0, "HookedFn::HookStorage::args offset is not 0");
 
-    // Store args.
-    // TODO: Handle all the arguments the function takes.
-    //a.mov(rax, ptr(args_label));
-    a.mov(ptr(rax), rcx); // current thread context.
+    // Store args. Slot i of the args array is native argument i: positions 0-3 are rcx/rdx/r8/r9 (xmm0-3 for
+    // by-value floats), the rest are on the stack.
+    auto save_arg = [&a](const HookedFn::ArgSlot& slot) {
+        const auto args_offset = slot.position * 8;
 
-    auto args_start_offset = 8;
-
-    if (!fn->is_static()) {
-        args_start_offset = 16;
-        a.mov(ptr(rax, 8), rdx); // this ptr... probably.
-    }
-
-    auto save_arg = [&a](uint32_t args_offset, bool is_float) {
-        switch (args_offset) {
-        case 8: // rdx/xmm1
-            if (is_float) {
-                a.movq(ptr(rax, args_offset), xmm1);
-            } else {
-                a.mov(ptr(rax, args_offset), rdx);
-            }
+        switch (slot.position) {
+        case 0:
+            slot.is_float ? a.movq(ptr(rax, args_offset), xmm0) : a.mov(ptr(rax, args_offset), rcx);
             break;
-
-        case 16: // r8/xmm2
-            if (is_float) {
-                a.movq(ptr(rax, args_offset), xmm2);
-            } else {
-                a.mov(ptr(rax, args_offset), r8);
-            }
+        case 1:
+            slot.is_float ? a.movq(ptr(rax, args_offset), xmm1) : a.mov(ptr(rax, args_offset), rdx);
             break;
-
-        case 24: // r9/xmm3
-            if (is_float) {
-                a.movq(ptr(rax, args_offset), xmm3);
-            } else {
-                a.mov(ptr(rax, args_offset), r9);
-            }
+        case 2:
+            slot.is_float ? a.movq(ptr(rax, args_offset), xmm2) : a.mov(ptr(rax, args_offset), r8);
             break;
-
+        case 3:
+            slot.is_float ? a.movq(ptr(rax, args_offset), xmm3) : a.mov(ptr(rax, args_offset), r9);
+            break;
         default:
-            // stack args
-            if (args_offset >= 32) {
-                a.mov(r11, ptr(rsp, sizeof(void*) + (args_offset)));
-                a.mov(ptr(rax, args_offset), r11);
-            }
-
+            // Stack arguments, above the return address and the 4 home slots.
+            a.mov(r11, ptr(rsp, sizeof(void*) + slot.position * 8));
+            a.mov(ptr(rax, args_offset), r11);
             break;
         }
     };
-    
-    const auto num_params = fn->get_num_params();
 
-    // +2 for buffer params to fix possible corruption.
-    for (auto i = 0u; i < num_params + HIDDEN_ARGUMENT_COUNT; ++i) {
-        auto is_float = false;
-
-        if (i < num_params) {
-            auto arg_ty = arg_tys[i];
-
-            if (arg_ty->get_full_name() == "System.Single") {
-                is_float = true;
-            }
-        }
-
-        const auto args_offset = args_start_offset + (i * 8);
-
-        save_arg(args_offset, is_float);
+    for (const auto& slot : slots) {
+        save_arg(slot);
     }
-
 
     a.mov(rax, rsp);
     a.mov(rax, ptr(rax)); // return address.
@@ -351,12 +435,44 @@ void HookManager::create_jitted_facilitator(std::unique_ptr<HookManager::HookedF
     a.sub(rsp, STACK_STORAGE_AMOUNT);
     a.and_(rsp, -16);
 
+    // A spare slot on the stack is not known to be an argument: it can be the caller's own data (a struct return
+    // buffer, a local), which the pre-hook can change through a pointer. Keep what each held, in this frame (above
+    // the callee's home space), to tell afterwards whether the pre-hook set the slot.
+    int32_t spare_offset = 0;
+
+    for (const auto& slot : slots) {
+        if (slot.spare && slot.position >= 4) {
+            spare_offset -= (int32_t)sizeof(void*);
+            a.mov(r11, ptr(rbx, sizeof(void*) * 2 + slot.position * 8)); // rbx: one push below the entry rsp
+            a.mov(ptr(rbx, spare_offset), r11);
+        }
+    }
+
     // Call on_pre_hook.
     a.mov(rcx, ptr(hook_label));
     a.call(ptr(on_pre_hook_label));
 
     // Save the return value so we can see if we need to call the original later.
     a.mov(r11, rax);
+
+    // A spare slot the pre-hook did not set is read again from the stack, so that the restore below puts back what
+    // is there now, not what was there before the pre-hook ran.
+    spare_offset = 0;
+
+    for (const auto& slot : slots) {
+        if (slot.spare && slot.position >= 4) {
+            const auto set_by_hook = a.newLabel();
+
+            spare_offset -= (int32_t)sizeof(void*);
+            a.mov(rax, ptr(r12)); // args ptr
+            a.mov(rcx, ptr(rax, slot.position * 8));
+            a.cmp(rcx, ptr(rbx, spare_offset));
+            a.jne(set_by_hook);
+            a.mov(rcx, ptr(rbx, sizeof(void*) * 2 + slot.position * 8));
+            a.mov(ptr(rax, slot.position * 8), rcx);
+            a.bind(set_by_hook);
+        }
+    }
     
     // restore rsp
     a.mov(rsp, rbx);
@@ -364,68 +480,40 @@ void HookManager::create_jitted_facilitator(std::unique_ptr<HookManager::HookedF
 
     a.pop(r12); // restore storage
 
-    // Restore args.
-    a.mov(rax, ptr(r10)); // set up args ptr from storage.
-    a.mov(rcx, ptr(rax)); // current thread context.
-
-    if (!fn->is_static()) {
-        a.mov(rdx, ptr(rax, 8)); // this ptr... probably.
+    // Restore args. Stack slots first: they use rax as scratch, which then holds the args ptr for the registers.
+    for (const auto& slot : slots) {
+        if (slot.position >= 4) {
+            a.mov(rax, ptr(r10));
+            a.mov(rax, ptr(rax, slot.position * 8));
+            a.mov(ptr(rsp, sizeof(void*) + slot.position * 8), rax);
+        }
     }
 
-    auto restore_arg = [&a](uint32_t args_offset, bool is_float) {
-        switch (args_offset) {
-        case 8: // rdx/xmm1
-            if (is_float) {
-                a.movq(xmm1, ptr(rax, args_offset));
-            } else {
-                a.mov(rdx, ptr(rax, args_offset));
-            }
-            break;
+    a.mov(rax, ptr(r10)); // set up args ptr from storage.
 
-        case 16: // r8/xmm2
-            if (is_float) {
-                a.movq(xmm2, ptr(rax, args_offset));
-            } else {
-                a.mov(r8, ptr(rax, args_offset));
-            }
-            break;
+    auto restore_arg = [&a](const HookedFn::ArgSlot& slot) {
+        const auto args_offset = slot.position * 8;
 
-        case 24: // r9/xmm3
-            if (is_float) {
-                a.movq(xmm3, ptr(rax, args_offset));
-            } else {
-                a.mov(r9, ptr(rax, args_offset));
-            }
+        switch (slot.position) {
+        case 0:
+            slot.is_float ? a.movq(xmm0, ptr(rax, args_offset)) : a.mov(rcx, ptr(rax, args_offset));
             break;
-
+        case 1:
+            slot.is_float ? a.movq(xmm1, ptr(rax, args_offset)) : a.mov(rdx, ptr(rax, args_offset));
+            break;
+        case 2:
+            slot.is_float ? a.movq(xmm2, ptr(rax, args_offset)) : a.mov(r8, ptr(rax, args_offset));
+            break;
+        case 3:
+            slot.is_float ? a.movq(xmm3, ptr(rax, args_offset)) : a.mov(r9, ptr(rax, args_offset));
+            break;
         default:
-            if (args_offset >= 32) {
-                a.mov(rax, ptr(r10));
-                a.mov(rax, ptr(rax, args_offset));
-                a.mov(ptr(rsp, sizeof(void*) + (args_offset)), rax);
-                //a.mov(rax, ptr(r10)); // deref storage.
-            }
-
-            // TODO: handle stack args.
             break;
         }
     };
 
-    // +2 for buffer params to fix possible corruption.
-    for (auto i = 0u; i < num_params + HIDDEN_ARGUMENT_COUNT; ++i) {
-        auto is_float = false;
-
-        if (i < num_params) {
-            auto arg_ty = arg_tys[i];
-
-            if (arg_ty->get_full_name() == "System.Single") {
-                is_float = true;
-            }
-        }
-
-        auto args_offset = args_start_offset + (i * 8);
-        
-        restore_arg(args_offset, is_float);
+    for (const auto& slot : slots) {
+        restore_arg(slot);
     }
 
     // Call original function.
@@ -465,7 +553,7 @@ void HookManager::create_jitted_facilitator(std::unique_ptr<HookManager::HookedF
     constexpr auto ret_val_offset = offsetof(HookedFn::HookStorage, ret_val);
     //a.lea(rcx, ptr(r10, ret_val_offset));
 
-    auto is_ret_ty_float = hook->ret_ty->get_full_name() == "System.Single";
+    auto is_ret_ty_float = HookedFn::is_float_type(hook->ret_ty);
 
     if (is_ret_ty_float) {
         a.movq(ptr(r10, ret_val_offset), xmm0);
@@ -556,10 +644,17 @@ HookManager::HookId HookManager::add(sdk::REMethodDefinition* fn, HookManager::P
 
     spdlog::info("[HookManager] Adding hook for '{}' @ {:p}...", fn->get_name(), target_fn);
 
+    // m_map_mux guards m_hooked_fns only. Never wait on a hook's access_mux while holding it:
+    // callbacks run with access_mux held shared and may call add()/remove() themselves.
+    std::unique_lock map_lock{m_map_mux};
+
     if (auto search = m_hooked_fns.find(fn); search != m_hooked_fns.end()) {
+        // Entries in m_hooked_fns are never erased, so the HookedFn outlives the map lock.
+        auto hook = search->second.get();
+        map_lock.unlock();
+
         spdlog::info("[HookManager] Reusing existing hook...");
 
-        auto& hook = search->second;
         std::scoped_lock _{hook->mux};
         std::unique_lock __{hook->access_mux};
         auto hook_id = m_next_hook_id++;
@@ -573,6 +668,8 @@ HookManager::HookId HookManager::add(sdk::REMethodDefinition* fn, HookManager::P
         return hook_id;
     }
 
+    // Keep holding m_map_mux while creating, so two threads can't both create a hook for fn.
+    // Nothing below waits on an access_mux, so this can't deadlock with in-flight callbacks.
     spdlog::info("[HookManager] Creating a new hook...");
 
     auto hook = std::make_unique<HookedFn>(*this);
@@ -594,11 +691,14 @@ HookManager::HookId HookManager::add(sdk::REMethodDefinition* fn, HookManager::P
     auto& fn_hook = hook->fn_hook;
 
     // Create the facilitator! this really important!
+    auto hook_failed = false;
+
     create_jitted_facilitator(hook, fn,
         [&](){
             fn_hook = std::make_unique<FunctionHook>(hook->target_fn, (void*)hook->facilitator_fn);
             if (!fn_hook->create()) {
                 spdlog::error("[HookManager] Failed to hook function for '{}'", fn->get_name());
+                hook_failed = true;
                 return uintptr_t{0};
             }
             return fn_hook->get_original();
@@ -606,6 +706,11 @@ HookManager::HookId HookManager::add(sdk::REMethodDefinition* fn, HookManager::P
         [&]() {
         }
     );
+
+    if (hook_failed) {
+        spdlog::error("[HookManager] Aborting hook for '{}'", fn->get_name());
+        return HookId{};
+    }
 
     m_hooked_fns.emplace(fn, std::move(hook));
 
@@ -635,6 +740,9 @@ HookManager::HookId HookManager::add_vtable(::REManagedObject* obj, sdk::REMetho
         spdlog::error("[HookManager] Cannot add non-virtual function with add_vtable, use add instead.");
         return HookId{};
     }
+
+    // m_vtable_mux guards m_hooked_vtables. It is never held together with m_map_mux.
+    std::unique_lock vtable_lock{m_vtable_mux};
 
     auto search = m_hooked_vtables.find(obj);
 
@@ -701,11 +809,13 @@ HookManager::HookId HookManager::add_vtable(::REManagedObject* obj, sdk::REMetho
     //auto& arg_tys = hook_fn->arg_tys;
 
     // Create the facilitator! this really important!
+    auto hook_failed = false;
+
     create_jitted_facilitator(hook_fn, fn,
         [&]() -> uintptr_t {
             if (!hook->vtable_hook->hook_method(fn->get_virtual_index(), (void*)hook_fn->facilitator_fn)) {
                 spdlog::error("[HookManager] Failed to hook vtable method for {:x}", (uintptr_t)obj);
-                hook_fn = nullptr;
+                hook_failed = true;
                 return 0;
             }
 
@@ -716,21 +826,40 @@ HookManager::HookId HookManager::add_vtable(::REManagedObject* obj, sdk::REMetho
         }
     );
 
+    if (hook_failed) {
+        // Remove the residual entry so a later find() cannot hit a dead hook.
+        // Erasing also destroys the HookedFn, which releases the jitted facilitator.
+        hook->hooked_fns.erase(fn);
+        return 0;
+    }
+
     spdlog::info("[HookManager] VT Hook {} added for '{}' @ {:p}", hook_id, fn->get_name(), fn->get_function());
 
     return hook_id;
 }
 
 void HookManager::remove(sdk::REMethodDefinition* fn, HookId id) {
-    if (auto search = m_hooked_fns.find(fn); search != m_hooked_fns.end()) {
+    HookedFn* hooked_fn{};
+
+    {
+        // See add(): never wait on a hook's access_mux while holding m_map_mux.
+        std::scoped_lock map_lock{m_map_mux};
+
+        if (auto search = m_hooked_fns.find(fn); search != m_hooked_fns.end()) {
+            hooked_fn = search->second.get(); // never erased, outlives the lock
+        }
+    }
+
+    if (hooked_fn != nullptr) {
         spdlog::info("[HookManager] Removing hook ID {} from '{}'", id, fn->get_name());
 
-        auto& hook = search->second;
-        auto& cbs = hook->cbs;
-        std::scoped_lock _{hook->mux};
-        std::unique_lock __{hook->access_mux};
-        cbs.erase(std::remove_if(cbs.begin(), cbs.end(), [id](const HookCallback& cb) { return cb.id == id; }));
+        auto& cbs = hooked_fn->cbs;
+        std::scoped_lock _{hooked_fn->mux};
+        std::unique_lock __{hooked_fn->access_mux};
+        cbs.erase(std::remove_if(cbs.begin(), cbs.end(), [id](const HookCallback& cb) { return cb.id == id; }), cbs.end());
     } else {
+        std::scoped_lock vtable_lock{m_vtable_mux};
+
         std::vector<::REManagedObject*> queued_vtable_deletions{};
 
         // Search through the vtable hooks.
@@ -743,6 +872,7 @@ void HookManager::remove(sdk::REMethodDefinition* fn, HookId id) {
                 auto& hook_fn = search->second;
                 auto& cbs = hook_fn->cbs;
                 std::scoped_lock _{hook->mux};
+                std::unique_lock access_lock{hook_fn->access_mux};
                 cbs.erase(std::remove_if(cbs.begin(), cbs.end(), [id](const HookCallback& cb) { return cb.id == id; }), cbs.end());
 
                 if (cbs.empty()) {

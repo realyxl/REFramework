@@ -147,12 +147,12 @@ FetchContent_Declare(bddisasm
 )
 FetchContent_MakeAvailable(bddisasm)
 
-message(STATUS "Fetching kananlib (8c27b656734355db0f2893581fd62e838fa130ad)...")
+message(STATUS "Fetching kananlib (2fa8346776be7117e9530ba88d3a6e474e18c0f6)...")
 FetchContent_Declare(kananlib
 	GIT_REPOSITORY
 		"https://github.com/cursey/kananlib"
 	GIT_TAG
-		8c27b656734355db0f2893581fd62e838fa130ad
+		2fa8346776be7117e9530ba88d3a6e474e18c0f6
 )
 FetchContent_MakeAvailable(kananlib)
 
@@ -395,6 +395,7 @@ endif()
 # Target: utility
 set(utility_SOURCES
 	cmake.toml
+	"shared/utility/Arm64EC.hpp"
 	"shared/utility/Exceptions.cpp"
 	"shared/utility/Exceptions.hpp"
 	"shared/utility/FunctionHook.cpp"
@@ -616,6 +617,110 @@ if(REF_BUILD_FRAMEWORK AND CMAKE_SIZEOF_VOID_P EQUAL 8) # build-framework
 		"shared/sdk/regenny/dd2/via/typeinfo/TypeInfo.hpp"
 		"shared/sdk/regenny/dd2/via/vec3.hpp"
 		"shared/sdk/regenny/dd2/via/vec4.hpp"
+		"shared/sdk/regenny/dd2_tdb83/BullShit.hpp"
+		"shared/sdk/regenny/dd2_tdb83/DeserializeSequence.hpp"
+		"shared/sdk/regenny/dd2_tdb83/ManagedVtable.hpp"
+		"shared/sdk/regenny/dd2_tdb83/RTInternal.hpp"
+		"shared/sdk/regenny/dd2_tdb83/RayTrace.hpp"
+		"shared/sdk/regenny/dd2_tdb83/RenderEntity.hpp"
+		"shared/sdk/regenny/dd2_tdb83/System/String.hpp"
+		"shared/sdk/regenny/dd2_tdb83/TypeDefinition.hpp"
+		"shared/sdk/regenny/dd2_tdb83/game/IkArmFit.hpp"
+		"shared/sdk/regenny/dd2_tdb83/game/InputSystem.hpp"
+		"shared/sdk/regenny/dd2_tdb83/tdb73/AttributeDef.hpp"
+		"shared/sdk/regenny/dd2_tdb83/tdb73/Field.hpp"
+		"shared/sdk/regenny/dd2_tdb83/tdb73/FieldImpl.hpp"
+		"shared/sdk/regenny/dd2_tdb83/tdb73/MethodDefinition.hpp"
+		"shared/sdk/regenny/dd2_tdb83/tdb73/MethodImpl.hpp"
+		"shared/sdk/regenny/dd2_tdb83/tdb73/ParamList.hpp"
+		"shared/sdk/regenny/dd2_tdb83/tdb73/ParameterDef.hpp"
+		"shared/sdk/regenny/dd2_tdb83/tdb73/Property.hpp"
+		"shared/sdk/regenny/dd2_tdb83/tdb73/PropertyImpl.hpp"
+		"shared/sdk/regenny/dd2_tdb83/tdb73/TDB.hpp"
+		"shared/sdk/regenny/dd2_tdb83/tdb73/TypeDefinition.hpp"
+		"shared/sdk/regenny/dd2_tdb83/tdb73/TypeImpl.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/Application.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/BasisPlane.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/CameraType.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/Capsule.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/Color.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/Component.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/DeviceOrientation.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/DisplayType.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/Folder.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/GameObject.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/IntArray.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/JobSet.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/Joint.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/JointArray.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/JointData.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/JointDesc.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/JointMap.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/ManagedObjectArray.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/MobileBarState.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/Motion.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/Object.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/Point.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/Range.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/RenderType.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/Scene.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/SceneArray.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/SceneManager.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/SceneView.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/Size.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/Sphere.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/Transform.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/UInt8Array.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/UIntArray.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/UIntArrayArray.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/Window.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/array.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/behaviortree/BehaviorTree.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/behaviortree/BehaviorTreeCoreHandleArray.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/behaviortree/BehaviorTreeData.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/behaviortree/Condition.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/behaviortree/Core.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/behaviortree/CoreHandle.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/behaviortree/NodeArray.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/behaviortree/NodeArray2.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/behaviortree/NodeStatus.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/behaviortree/Selector.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/behaviortree/SelectorFSM.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/behaviortree/TreeNode.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/behaviortree/TreeNodeData.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/behaviortree/TreeObject.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/behaviortree/TreeObjectData.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/clr/ManagedObject.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/fixed_array_jobs.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/gui/Control.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/gui/GUI.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/gui/GUIManager.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/gui/GUIMeshRenderer.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/gui/PlayObject.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/gui/PrimitiveContext.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/gui/TransformObject.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/gui/View.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/gui/Window.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/mat4.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/motion/AxisDirection.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/motion/Chain.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/motion/ChainCollisionArray.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/motion/ChainCollisionData.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/motion/ChainCollisionTop.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/motion/ChainCollisions.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/motion/Data.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/motion/InterpolationMode.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/motion/MotionFsm2.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/motion/MotionFsm2Internal.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/motion/MotionFsm2Layer.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/motion/MotionFsm2RawData.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/motion/MotionFsm2Resource.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/motion/SecondaryAnimation.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/motion/TransitionData.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/motion/TransitionMap.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/typeinfo/TypeInfo.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/vec3.hpp"
+		"shared/sdk/regenny/dd2_tdb83/via/vec4.hpp"
 		"shared/sdk/regenny/mhrise/via/Capsule.hpp"
 		"shared/sdk/regenny/mhrise/via/OBB.hpp"
 		"shared/sdk/regenny/mhrise/via/Sphere.hpp"
@@ -1404,6 +1509,21 @@ endif()
 # Target: REFramework
 if(REF_BUILD_FRAMEWORK AND CMAKE_SIZEOF_VOID_P EQUAL 8) # build-framework
 	set(CMKR_TARGET REFramework)
+	set_source_files_properties(
+	    "src/cimgui/cimgui.cpp"
+	    PROPERTIES COMPILE_DEFINITIONS
+	        "igTreeNode_Str=igTreeNode_Str_cimgui_generated;
+	         igTreeNode_StrStr=igTreeNode_StrStr_cimgui_generated;
+	         igTreeNode_StrStr0=igTreeNode_StrStr0_cimgui_generated;
+	         igTreeNodeV_Str=igTreeNodeV_Str_cimgui_generated;
+	         igTreeNodeEx_Str=igTreeNodeEx_Str_cimgui_generated;
+	         igTreeNodeEx_StrStr=igTreeNodeEx_StrStr_cimgui_generated;
+	         igTreeNodeEx_StrStr0=igTreeNodeEx_StrStr0_cimgui_generated;
+	         igTreeNodeExV_Str=igTreeNodeExV_Str_cimgui_generated;
+	         igCollapsingHeader_TreeNodeFlags=igCollapsingHeader_TreeNodeFlags_cimgui_generated;
+	         igCollapsingHeader_BoolPtr=igCollapsingHeader_BoolPtr_cimgui_generated"
+	)
+
 	set(REFramework_SOURCES
 		cmake.toml
 		"src/D3D11Hook.cpp"
@@ -1433,6 +1553,7 @@ if(REF_BUILD_FRAMEWORK AND CMAKE_SIZEOF_VOID_P EQUAL 8) # build-framework
 		"src/WindowsMessageHook.hpp"
 		"src/cimgui/cimgui.cpp"
 		"src/cimgui/cimgui.h"
+		"src/cimgui/cimgui_ref.cpp"
 		"src/mods/APIProxy.cpp"
 		"src/mods/APIProxy.hpp"
 		"src/mods/BackBufferRenderer.cpp"
@@ -1519,6 +1640,8 @@ if(REF_BUILD_FRAMEWORK AND CMAKE_SIZEOF_VOID_P EQUAL 8) # build-framework
 		"src/re2-imgui/re2_imconfig.hpp"
 		"src/utility/ImGui.cpp"
 		"src/utility/ImGui.hpp"
+		"src/utility/PersistentTreeState.hpp"
+		"src/utility/SafeCallbackVector.hpp"
 	)
 
 	add_library(REFramework SHARED)

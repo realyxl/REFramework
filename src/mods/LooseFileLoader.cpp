@@ -470,6 +470,20 @@ bool LooseFileLoader::can_loosely_load_file(const wchar_t* path) {
     if (sdk::GameIdentity::get().tdb_ver() <= 67) {
         return safe_exists(path);
     }
+
+    if (m_path_to_hash_hook == nullptr) {
+        // hook() logs its own failure once; don't spam the log on every call when it failed.
+        if (m_attempted_hook) {
+            return false;
+        }
+
+        hook();
+
+        if (m_path_to_hash_hook == nullptr) {
+            return false;
+        }
+    }
+
     auto hash = m_path_to_hash_hook->get_original<decltype(path_to_hash_hook)>()(path);
     return handle_path(path, hash);
 }

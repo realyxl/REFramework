@@ -19,6 +19,7 @@ extern "C" {
 };
 
 #include <imgui.h>
+#include <imgui_internal.h>
 #include <imgui_freetype.h>
 #include <ImGuizmo.h>
 #include <imnodes.h>
@@ -30,6 +31,7 @@ extern "C" {
 
 #include "utility/Module.hpp"
 #include "utility/Patch.hpp"
+#include "utility/PersistentTreeState.hpp"
 #include "utility/Scan.hpp"
 #include "utility/Thread.hpp"
 
@@ -254,8 +256,29 @@ try {
 
 REFramework::REFramework(HMODULE reframework_module)
     : m_game_module{GetModuleHandle(0)}
-    , m_logger{spdlog::basic_logger_mt("REFramework", (get_persistent_dir("re2_framework_log.txt")).string(), true)}
     {
+
+    // Preserve the previous session's log instead of overwriting it, so it can still be
+    // inspected after a crash or a restart (re2_framework_log.txt -> re2_framework_log.prev.txt).
+    const auto log_path = get_persistent_dir("re2_framework_log.txt");
+    bool log_rotated = false;
+    std::string log_prev_path;
+
+    {
+        std::error_code ec;
+
+        if (std::filesystem::exists(log_path, ec)) {
+            auto prev = log_path.parent_path() / (log_path.stem().string() + ".prev" + log_path.extension().string());
+
+            std::filesystem::remove(prev, ec);
+            std::filesystem::rename(log_path, prev, ec);
+
+            log_rotated = !ec;
+            log_prev_path = prev.string();
+        }
+    }
+
+    m_logger = spdlog::basic_logger_mt("REFramework", log_path.string(), true);
 
     s_reframework_module = reframework_module;
     m_dist_sink = std::make_shared<spdlog::sinks::dist_sink_mt>();
@@ -267,6 +290,10 @@ REFramework::REFramework(HMODULE reframework_module)
 
     spdlog::set_default_logger(m_logger);
     spdlog::flush_on(spdlog::level::info);
+
+    if (log_rotated) {
+        spdlog::info("Previous log preserved as {}", log_prev_path);
+    }
 
     if (s_fallback_appdata) {
         spdlog::warn("Failed to write to current directory, falling back to appdata folder");
@@ -496,12 +523,6 @@ REFramework::REFramework(HMODULE reframework_module)
         }
     }
 
-    LooseTextureLoader::get().early_initialize();
-
-    if (gi.tdb_ver() >= 81) {
-        FaultyFileDetector::early_init();
-    }
-
     if (gi.is_re8()) {
         auto startup_lookup_thread = std::make_unique<std::thread>([this]() {
             // Fixes a crash on some machines when starting the game
@@ -533,6 +554,16 @@ REFramework::REFramework(HMODULE reframework_module)
 
     if (gi.is_reengine_at()) {
         utility::ThreadSuspender suspender{};
+        IntegrityCheckBypass::PristineSyscalls pristine_syscalls{};
+
+        // Inside the frozen region, so that these hooks and the pak hooks below are in place before the game
+        // mounts its paks. Before it, their scans took long enough for the game to mount first on some setups.
+        LooseTextureLoader::get().early_initialize();
+
+        if (gi.tdb_ver() >= 81) {
+            FaultyFileDetector::early_init();
+        }
+
         IntegrityCheckBypass::ignore_application_entries();
 
         if (gi.is_re8() || gi.is_re4() || gi.is_sf6()) {
@@ -558,6 +589,7 @@ REFramework::REFramework(HMODULE reframework_module)
 
         // Seen in SF6
         IntegrityCheckBypass::remove_stack_destroyer();
+        pristine_syscalls.restore();
         suspender.resume();
     }
 
@@ -819,6 +851,30 @@ REFramework::~REFramework() {
 
     m_d3d_monitor_thread.reset();
 
+    const bool ui_layout_save_pending = std::exchange(m_ui_layout_save_pending, false);
+    m_wants_save_imgui_config = false;
+    const bool can_save_imgui_config = m_has_frame && ImGui::GetCurrentContext() != nullptr;
+
+    if (ui_layout_save_pending) {
+        if (m_mods_fully_initialized && can_save_imgui_config) {
+            save_config();
+
+            if (const auto* ini_filename = ImGui::GetIO().IniFilename; ini_filename != nullptr) {
+                ImGui::SaveIniSettingsToDisk(ini_filename);
+            }
+        }
+    } else {
+        if (m_wants_save_config && m_mods_fully_initialized) {
+            save_config();
+        }
+
+        if (can_save_imgui_config) {
+            if (const auto* ini_filename = ImGui::GetIO().IniFilename; ini_filename != nullptr) {
+                ImGui::SaveIniSettingsToDisk(ini_filename);
+            }
+        }
+    }
+
     if (m_is_d3d11) {
         deinit_d3d11();
     }
@@ -830,6 +886,10 @@ REFramework::~REFramework() {
     ImGui_ImplWin32_Shutdown();
 
     if (m_initialized) {
+        // Destroy ImNodes contexts created during initialization (both D3D11 and
+        // D3D12 backends call ImNodes::CreateContext; a single DestroyContext is
+        // sufficient as ImNodes keeps one global context).
+        ImNodes::DestroyContext();
         ImGui::DestroyContext();
     }
 }
@@ -865,6 +925,16 @@ void REFramework::run_imgui_frame(bool from_present) {
 
     draw_ui();
     m_last_draw_ui = m_draw_ui;
+
+    ensure_ui_layout_baseline();
+    process_ui_layout_save(from_present);
+
+    if (m_wants_save_imgui_config.exchange(false)) {
+        if (const auto* ini_filename = ImGui::GetIO().IniFilename; ini_filename != nullptr) {
+            ImGui::SaveIniSettingsToDisk(ini_filename);
+            spdlog::info("Saved ImGui configuration");
+        }
+    }
 
     IMGUIZMO_NAMESPACE::BeginFrame();
 
@@ -1356,7 +1426,9 @@ bool REFramework::on_message(HWND wnd, UINT message, WPARAM w_param, LPARAM l_pa
                 WM_CLOSE,
                 WM_DPICHANGED,
                 WM_SIZING,
-                WM_MOUSEACTIVATE
+                WM_MOUSEACTIVATE,
+                // Not input for the UI. The game refuses SC_MONITORPOWER; DefWindowProc would turn the display off.
+                WM_SYSCOMMAND
             };
 
             if (!forcefully_allowed_messages.contains(message)) {
@@ -1485,8 +1557,41 @@ void REFramework::set_draw_ui(bool state, bool should_save) {
         REFrameworkConfig::get()->get_menu_open()->value() = state;
     }
 
-    if (state != prev_state && should_save && m_game_data_initialized) {
-        save_config();
+    if (state != prev_state && should_save) {
+        if (!state) {
+            if (m_main_window_display_size.x > 0.0f && m_main_window_display_size.y > 0.0f) {
+                REFrameworkConfig::get()->set_ui_layout_state(
+                    static_cast<int32_t>(m_main_window_display_size.x),
+                    static_cast<int32_t>(m_main_window_display_size.y),
+                    m_font_size);
+            }
+
+            m_ui_layout_save_pending = false;
+            m_wants_save_imgui_config = true;
+        }
+
+        if (m_game_data_initialized) {
+            save_config();
+        }
+    }
+}
+
+void REFramework::set_font_size_for_display(float size, float source_display_height) {
+    float current_display_height = 0.0f;
+    RECT client_rect{};
+
+    if (m_wnd != nullptr && GetClientRect(m_wnd, &client_rect)) {
+        current_display_height = static_cast<float>(client_rect.bottom - client_rect.top);
+    }
+
+    if (source_display_height > 0.0f && current_display_height > 0.0f) {
+        size *= current_display_height / source_display_height;
+    }
+
+    set_font_size(size);
+
+    if (current_display_height > 0.0f) {
+        m_font_display_height = current_display_height;
     }
 }
 
@@ -1630,7 +1735,213 @@ void REFramework::invalidate_device_objects() {
         ImGui_ImplDX12_InvalidateDeviceObjects();
     }
 
+    // The backend just destroyed every texture (TexID cleared, status Destroyed), but this runs on the present thread
+    // after ImGui::Render() built the frame's draw data, which still references them. ImGui would only ask for them
+    // again at the next NewFrame, and the backend's texture catch-up skips Destroyed, so the frame was drawn with a null
+    // texture descriptor (D3D12 debug layer: INVALID_DESCRIPTOR_HANDLE in SetGraphicsRootDescriptorTable). Request them
+    // now, as ImGui's NewFrame does for textures a backend destroyed mid-run.
+    for (auto tex : ImGui::GetPlatformIO().Textures) {
+        if (tex->Status == ImTextureStatus_Destroyed && !tex->WantDestroyNextFrame) {
+            tex->SetStatus(ImTextureStatus_WantCreate);
+        }
+    }
+
     m_wants_device_object_cleanup = false;
+}
+
+void REFramework::ensure_ui_layout_baseline() {
+    if (!m_mods_fully_initialized || REFrameworkConfig::get()->has_ui_layout_state()) {
+        return;
+    }
+
+    const auto display_size = ImGui::GetIO().DisplaySize;
+
+    if (display_size.x <= 0.0f || display_size.y <= 0.0f) {
+        return;
+    }
+
+    REFrameworkConfig::get()->set_ui_layout_state(
+        static_cast<int32_t>(display_size.x),
+        static_cast<int32_t>(display_size.y),
+        m_font_size);
+    request_save_config();
+}
+
+void REFramework::process_ui_layout_save(bool from_present) {
+    if (!m_ui_layout_save_pending || from_present ||
+        std::chrono::steady_clock::now() - m_ui_layout_last_changed < std::chrono::milliseconds{500}) {
+        return;
+    }
+
+    m_ui_layout_save_pending = false;
+    request_save_config();
+    m_wants_save_imgui_config = true;
+    m_saved_ui_display_size = m_main_window_display_size;
+}
+
+void REFramework::scale_font_for_display(float display_height) {
+    if (display_height <= 0.0f) {
+        return;
+    }
+
+    if (m_font_display_height > 0.0f && m_font_display_height != display_height) {
+        m_font_size *= display_height / m_font_display_height;
+    }
+
+    m_font_display_height = display_height;
+}
+
+void REFramework::track_manual_ui_layout_changes() {
+    auto& context = *ImGui::GetCurrentContext();
+    const bool left_mouse_down = ImGui::IsMouseDown(ImGuiMouseButton_Left);
+    const bool left_mouse_released = ImGui::IsMouseReleased(ImGuiMouseButton_Left);
+
+    for (const auto* window : context.Windows) {
+        if (window->LastFrameActive != context.FrameCount ||
+            (window->Flags & (ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_ChildWindow)) != 0) {
+            continue;
+        }
+
+        const UIWindowGeometry geometry{window->Pos, window->SizeFull};
+        const auto [entry, inserted] = m_ui_window_geometries.try_emplace(window->ID, geometry);
+
+        if (inserted) {
+            continue;
+        }
+
+        const bool geometry_changed =
+            entry->second.position.x != geometry.position.x ||
+            entry->second.position.y != geometry.position.y ||
+            entry->second.size.x != geometry.size.x ||
+            entry->second.size.y != geometry.size.y;
+
+        entry->second = geometry;
+
+        if (geometry_changed && (left_mouse_down || left_mouse_released)) {
+            m_manual_ui_geometry_dirty = true;
+        }
+    }
+
+    if (m_ui_layout_save_pending) {
+        m_manual_ui_geometry_dirty = false;
+    } else if (left_mouse_released && std::exchange(m_manual_ui_geometry_dirty, false)) {
+        m_wants_save_imgui_config = true;
+    }
+}
+
+void REFramework::preserve_main_window_position(const char* window_name) {
+    const auto previous_display_size = m_main_window_display_size;
+    const auto current_display_size = ImGui::GetIO().DisplaySize;
+
+    if (current_display_size.x <= 0.0f || current_display_size.y <= 0.0f) {
+        return;
+    }
+
+    m_main_window_display_size = current_display_size;
+
+    const bool display_size_changed =
+        previous_display_size.x > 0.0f && previous_display_size.y > 0.0f &&
+        (previous_display_size.x != m_main_window_display_size.x ||
+         previous_display_size.y != m_main_window_display_size.y);
+
+    scale_font_for_display(m_main_window_display_size.y);
+
+    if (!m_loaded_saved_ui_display_size) {
+        m_loaded_saved_ui_display_size = true;
+        const auto config_path = get_persistent_dir(REFrameworkConfig::REFRAMEWORK_CONFIG_NAME.data()).string();
+
+        if (fs::exists(utility::widen(config_path))) {
+            const utility::Config cfg{config_path};
+            m_saved_ui_display_size = ImVec2{
+                static_cast<float>(cfg.get<int32_t>(REFrameworkConfig::UI_MONITOR_WIDTH_CONFIG_NAME.data()).value_or(0)),
+                static_cast<float>(cfg.get<int32_t>(REFrameworkConfig::UI_MONITOR_HEIGHT_CONFIG_NAME.data()).value_or(0))};
+        }
+    }
+
+    ImVec2 position{};
+    ImVec2 window_size{};
+    bool restoring_scaled_size = false;
+    bool returned_to_saved_display = false;
+
+    const auto* settings = ImGui::FindWindowSettingsByID(ImHashStr(window_name));
+    const bool current_display_is_saved_display =
+        m_saved_ui_display_size.x > 0.0f && m_saved_ui_display_size.y > 0.0f &&
+        m_saved_ui_display_size.x == m_main_window_display_size.x &&
+        m_saved_ui_display_size.y == m_main_window_display_size.y;
+
+    if (display_size_changed && m_ui_layout_save_pending && current_display_is_saved_display && settings != nullptr) {
+        position = ImVec2{static_cast<float>(settings->Pos.x), static_cast<float>(settings->Pos.y)};
+        window_size = ImVec2{static_cast<float>(settings->Size.x), static_cast<float>(settings->Size.y)};
+        restoring_scaled_size = true;
+        returned_to_saved_display = true;
+        m_ui_layout_save_pending = false;
+    } else if (const auto* window = ImGui::FindWindowByName(window_name); window != nullptr) {
+        position = window->Pos;
+        window_size = window->Size;
+
+        if (display_size_changed) {
+            const ImVec2 display_scale{
+                m_main_window_display_size.x / previous_display_size.x,
+                m_main_window_display_size.y / previous_display_size.y};
+            position = ImVec2{position.x * display_scale.x, position.y * display_scale.y};
+            window_size = ImVec2{window_size.x * display_scale.x, window_size.y * display_scale.y};
+            restoring_scaled_size = true;
+        }
+    } else if (settings != nullptr) {
+        position = ImVec2{static_cast<float>(settings->Pos.x), static_cast<float>(settings->Pos.y)};
+        window_size = ImVec2{static_cast<float>(settings->Size.x), static_cast<float>(settings->Size.y)};
+
+        if (display_size_changed && m_last_window_size.x > 0.0f && m_last_window_size.y > 0.0f) {
+            const ImVec2 display_scale{
+                m_main_window_display_size.x / previous_display_size.x,
+                m_main_window_display_size.y / previous_display_size.y};
+            position = ImVec2{m_last_window_pos.x * display_scale.x, m_last_window_pos.y * display_scale.y};
+            window_size = ImVec2{m_last_window_size.x * display_scale.x, m_last_window_size.y * display_scale.y};
+            restoring_scaled_size = true;
+        } else if (m_saved_ui_display_size.x > 0.0f && m_saved_ui_display_size.y > 0.0f &&
+            (m_saved_ui_display_size.x != m_main_window_display_size.x ||
+             m_saved_ui_display_size.y != m_main_window_display_size.y)) {
+            const ImVec2 display_scale{
+                m_main_window_display_size.x / m_saved_ui_display_size.x,
+                m_main_window_display_size.y / m_saved_ui_display_size.y};
+            position = ImVec2{position.x * display_scale.x, position.y * display_scale.y};
+            window_size = ImVec2{window_size.x * display_scale.x, window_size.y * display_scale.y};
+            restoring_scaled_size = true;
+        }
+    } else {
+        return;
+    }
+
+    if (m_main_window_display_size.x > 0.0f && m_main_window_display_size.y > 0.0f) {
+        const auto visibility_padding = ImMax(ImGui::GetStyle().DisplayWindowPadding, ImGui::GetStyle().DisplaySafeAreaPadding);
+
+        if (position.x > m_main_window_display_size.x - visibility_padding.x) {
+            position.x = ImMax(0.0f, m_main_window_display_size.x - window_size.x);
+        } else if (position.x + window_size.x < visibility_padding.x) {
+            position.x = 0.0f;
+        }
+
+        if (position.y > m_main_window_display_size.y - visibility_padding.y) {
+            position.y = ImMax(0.0f, m_main_window_display_size.y - window_size.y);
+        } else if (position.y + window_size.y < visibility_padding.y) {
+            position.y = 0.0f;
+        }
+    }
+
+    ImGui::SetNextWindowPos(position, ImGuiCond_Always);
+
+    if (restoring_scaled_size) {
+        ImGui::SetNextWindowSize(window_size, ImGuiCond_Always);
+        REFrameworkConfig::get()->set_ui_layout_state(
+            static_cast<int32_t>(m_main_window_display_size.x),
+            static_cast<int32_t>(m_main_window_display_size.y),
+            m_font_size);
+
+        if (!returned_to_saved_display) {
+            m_ui_layout_save_pending = true;
+            m_ui_layout_last_changed = std::chrono::steady_clock::now();
+        }
+    }
 }
 
 void REFramework::draw_ui() {
@@ -1691,8 +2002,10 @@ void REFramework::draw_ui() {
 
     ImGui::PushFont(m_default_font, m_font_size);
     static const auto REF_NAME = std::format("REFramework [{}+{}-{:.8}]", REF_TAG, REF_COMMITS_PAST_TAG, REF_COMMIT_HASH);
+    preserve_main_window_position(REF_NAME.c_str());
     bool is_open = true;
     ImGui::Begin(REF_NAME.c_str(), &is_open);
+    const auto* main_window = ImGui::GetCurrentWindow();
     ImGui::Text("Default Menu Key: Insert");
     ImGui::Checkbox("Transparency", &m_ui_option_transparent);
     ImGui::SameLine();
@@ -1717,8 +2030,10 @@ void REFramework::draw_ui() {
         ImGui::TextWrapped("REFramework error: %s", m_error.c_str());
     }
 
-    m_last_window_pos = ImGui::GetWindowPos();
-    m_last_window_size = ImGui::GetWindowSize();
+    m_last_window_pos = main_window->Pos;
+    m_last_window_size = main_window->Size;
+
+    track_manual_ui_layout_changes();
 
     ImGui::PopFont();
     ImGui::End();
@@ -1784,7 +2099,7 @@ void REFramework::draw_about() {
 
         for (const auto& license : licenses) {
             if (ImGui::CollapsingHeader(license.name.c_str())) {
-                ImGui::TextWrapped(license.text.c_str());
+                ImGui::TextWrapped("%s", license.text.c_str());
             }
         }
 
@@ -1965,6 +2280,8 @@ bool REFramework::initialize() {
 
         IMGUI_CHECKVERSION();
         ImGui::CreateContext();
+        m_loaded_saved_ui_display_size = false;
+        m_saved_ui_display_size = {};
         ImNodes::SetImGuiContext(ImGui::GetCurrentContext());
         ImNodes::CreateContext();
 
@@ -1972,6 +2289,7 @@ bool REFramework::initialize() {
 
         static const auto imgui_ini = (get_persistent_dir() / "ref_ui.ini").string();
         ImGui::GetIO().IniFilename = imgui_ini.c_str();
+        reframework::ui::initialize_tree_state(get_persistent_dir() / "ref_dropdown_status.ini");
 
         spdlog::info("Initializing ImGui Win32");
 
@@ -2028,6 +2346,8 @@ bool REFramework::initialize() {
 
         IMGUI_CHECKVERSION();
         ImGui::CreateContext();
+        m_loaded_saved_ui_display_size = false;
+        m_saved_ui_display_size = {};
         ImNodes::SetImGuiContext(ImGui::GetCurrentContext());
         ImNodes::CreateContext();
 
@@ -2035,6 +2355,7 @@ bool REFramework::initialize() {
 
         static const auto imgui_ini = (get_persistent_dir() / "ref_ui.ini").string();
         ImGui::GetIO().IniFilename = imgui_ini.c_str();
+        reframework::ui::initialize_tree_state(get_persistent_dir() / "ref_dropdown_status.ini");
         
         if (!ImGui_ImplWin32_Init(m_wnd)) {
             spdlog::error("Failed to initialize ImGui ImplWin32.");
